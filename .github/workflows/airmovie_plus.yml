@@ -1,0 +1,831 @@
+# Arquivo ÚNICO.  Caminho no GitHub:  .github/workflows/airmovie_plus.yml
+# Depois de salvar: aba Actions > airmovie_plus > Run workflow.
+
+name: airmovie_plus
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Criar AirMoviePlus.m
+        run: |
+          cat > AirMoviePlus.m <<'AM_EOF'
+          // AirMoviePlus.m (Premium Cinema Edition)
+
+          #import <UIKit/UIKit.h>
+          #import <AVFoundation/AVFoundation.h>
+          #import <MediaPlayer/MediaPlayer.h>
+          #import <QuartzCore/QuartzCore.h>
+          #import <CoreImage/CoreImage.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
+          #include <string.h>
+          #import <math.h>
+
+          #pragma mark - Opções
+
+          typedef NS_ENUM(int, AMFlag) {
+              AMFHW = 0,
+              AMFFps60,
+              AMFBuffer,
+              AMFCap,
+              AMFQBtn,
+              AMFStats,
+              AMFPinch,
+              AMFOLED,
+              AMFHDR,
+              AMFSpatial,
+              AMFDialogue,
+              AMFResume,
+              AMFCount
+          };
+
+          static BOOL gOn[AMFCount];
+          static const BOOL kFlagDefault[AMFCount] = { YES, YES, YES, YES, YES, NO, YES, NO, NO, YES, NO, YES };
+          static NSString *const kFlagTitles[AMFCount] = {
+              @"Hardware até 4K",
+              @"Até 60 fps",
+              @"Pré-carregamento (Instant Play)",
+              @"Qualidade Máxima Automática",
+              @"Botão de qualidade/nitidez",
+              @"Estatísticas do vídeo",
+              @"Gesto de Pinça (Zoom)",
+              @"Modo Cinema OLED",
+              @"Modo HDR Simulado",
+              @"Áudio Espacial (Atmos Virtual)",
+              @"Estabilizador de Diálogos",
+              @"Retomar Inteligente (-5s)"
+          };
+
+          static NSString *AMFlagKey(int i) {
+              return [NSString stringWithFormat:@"am_flag_v25_%d", i];
+          }
+
+          static void AMLoadFlags(void) {
+              NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+              for (int i = 0; i < AMFCount; i++) {
+                  id v = [ud objectForKey:AMFlagKey(i)];
+                  gOn[i] = v ? [v boolValue] : kFlagDefault[i];
+              }
+          }
+
+          static const void *kWindowKey = &kWindowKey;
+          static __weak id gPlayer = nil;
+          static __weak id gIJK = nil;
+          static BOOL gSwitching = NO;
+          static NSInteger gUpscaleLevel = 0;
+          static NSInteger gScreenMode = 0; // 0 = Padrão, 1 = Preencher, 2 = Esticar
+          static CGFloat gCurrentScale = 1.0;
+
+          #pragma mark - Hook Genérico
+
+          static BOOL AMHook(Class cls, SEL sel, IMP imp, IMP *orig) {
+              Method m = (cls && sel) ? class_getInstanceMethod(cls, sel) : NULL;
+              if (m && imp && orig) {
+                  BOOL inherited = NO;
+                  Class sup = class_getSuperclass(cls);
+                  if (sup) {
+                      Method sm = class_getInstanceMethod(sup, sel);
+                      if (sm && method_getImplementation(sm) == method_getImplementation(m)) inherited = YES;
+                  }
+                  if (!inherited) {
+                      *orig = method_setImplementation(m, imp);
+                      return (*orig != NULL);
+                  }
+              }
+              return NO;
+          }
+
+          #pragma mark - Helpers
+
+          static NSArray<UIWindow *> *AMAllWindows(void) {
+              NSMutableArray<UIWindow *> *out = [NSMutableArray array];
+              UIApplication *app = [UIApplication sharedApplication];
+              if (!app) return out;
+              if (@available(iOS 13.0, *)) {
+                  for (UIScene *sc in app.connectedScenes) {
+                      if ([sc isKindOfClass:[UIWindowScene class]]) [out addObjectsFromArray:((UIWindowScene *)sc).windows];
+                  }
+              }
+              if (out.count == 0) [out addObjectsFromArray:app.windows];
+              return out;
+          }
+
+          static UIWindow *AMTopWindow(void) {
+              UIWindow *top = nil;
+              for (UIWindow *w in AMAllWindows()) { if (w.isKeyWindow) return w; top = w; }
+              return top;
+          }
+
+          static UIViewController *AMTopController(void) {
+              UIWindow *key = AMTopWindow();
+              UIViewController *vc = key.rootViewController;
+              while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) vc = vc.presentedViewController;
+              return vc;
+          }
+
+          static UIViewController *AMControllerForView(UIView *v) {
+              UIResponder *r = v;
+              while (r) { if ([r isKindOfClass:[UIViewController class]]) return (UIViewController *)r; r = r.nextResponder; }
+              return nil;
+          }
+
+          static UIViewController *AMTopFrom(UIViewController *vc) {
+              while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) vc = vc.presentedViewController;
+              return vc;
+          }
+
+          static UIView *AMPlayerView(id player) {
+              SEL s = NSSelectorFromString(@"view");
+              if (player && [player respondsToSelector:s]) {
+                  id v = ((id (*)(id, SEL))objc_msgSend)(player, s);
+                  if ([v isKindOfClass:[UIView class]]) return v;
+              }
+              return nil;
+          }
+
+          #pragma mark - Áudio (Spatial + Dialogue)
+
+          static void AMSetupAudio(void) {
+              @try {
+                  AVAudioSession *session = [AVAudioSession sharedInstance];
+                  if (gOn[AMFSpatial]) {
+                      [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback options:AVAudioSessionCategoryOptionAllowAirPlay | AVAudioSessionCategoryOptionDuckOthers error:nil];
+                      if (@available(iOS 15.0, *)) {
+                          [session setSupportsMultichannelContent:YES error:nil];
+                      }
+                  } else {
+                      [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback options:0 error:nil];
+                  }
+                  [session setActive:YES error:nil];
+              } @catch (NSException *e) {}
+          }
+
+          #pragma mark - Filtros de Vídeo (HDR / OLED / Tone Mapping)
+
+          static void AMApplyVideoFilters(void) {
+              id player = gPlayer;
+              UIView *pv = AMPlayerView(player);
+              if (!pv || !pv.layer) return;
+
+              Class CAFilter = NSClassFromString(@"CAFilter");
+              if (!CAFilter) return;
+
+              NSMutableArray *filters = [NSMutableArray array];
+
+              @try {
+                  if (gOn[AMFOLED]) {
+                      id contrast = ((id (*)(id, SEL, id))objc_msgSend)(CAFilter, NSSelectorFromString(@"filterWithName:"), @"colorContrast");
+                      [contrast setValue:@(1.3) forKey:@"inputAmount"];
+                      id saturate = ((id (*)(id, SEL, id))objc_msgSend)(CAFilter, NSSelectorFromString(@"filterWithName:"), @"colorSaturate");
+                      [saturate setValue:@(1.2) forKey:@"inputAmount"];
+                      id brightness = ((id (*)(id, SEL, id))objc_msgSend)(CAFilter, NSSelectorFromString(@"filterWithName:"), @"colorBrightness");
+                      [brightness setValue:@(-0.05) forKey:@"inputAmount"];
+                      [filters addObjectsFromArray:@[contrast, saturate, brightness]];
+                  }
+                  
+                  if (gOn[AMFHDR]) {
+                      id contrast = ((id (*)(id, SEL, id))objc_msgSend)(CAFilter, NSSelectorFromString(@"filterWithName:"), @"colorContrast");
+                      [contrast setValue:@(1.15) forKey:@"inputAmount"];
+                      id brightness = ((id (*)(id, SEL, id))objc_msgSend)(CAFilter, NSSelectorFromString(@"filterWithName:"), @"colorBrightness");
+                      [brightness setValue:@(0.1) forKey:@"inputAmount"];
+                      [filters addObjectsFromArray:@[contrast, brightness]];
+                  }
+              } @catch (NSException *e) {}
+
+              if (filters.count > 0) {
+                  [pv.layer setValue:filters forKey:@"filters"];
+              } else {
+                  [pv.layer setValue:nil forKey:@"filters"];
+              }
+          }
+
+          #pragma mark - Modos de Ecrã (IJK/AVPlayer)
+
+          static IMP s_origSetGravity = NULL;
+          static void AMSetGravity(AVPlayerLayer *layer, SEL sel, AVLayerVideoGravity gravity) {
+              if (gScreenMode == 1) ((void (*)(id, SEL, AVLayerVideoGravity))s_origSetGravity)(layer, sel, AVLayerVideoGravityResizeAspectFill);
+              else if (gScreenMode == 2) ((void (*)(id, SEL, AVLayerVideoGravity))s_origSetGravity)(layer, sel, AVLayerVideoGravityResize);
+              else ((void (*)(id, SEL, AVLayerVideoGravity))s_origSetGravity)(layer, sel, gravity);
+          }
+
+          static IMP s_origSetScaling = NULL;
+          static void AMSetScaling(id player, SEL sel, NSInteger mode) {
+              if (gScreenMode == 1) ((void (*)(id, SEL, NSInteger))s_origSetScaling)(player, sel, 1);
+              else if (gScreenMode == 2) ((void (*)(id, SEL, NSInteger))s_origSetScaling)(player, sel, 2);
+              else ((void (*)(id, SEL, NSInteger))s_origSetScaling)(player, sel, mode);
+          }
+
+          static void AMInstallScalingHooks(void) {
+              Class avLayer = NSClassFromString(@"AVPlayerLayer");
+              if (avLayer) AMHook(avLayer, NSSelectorFromString(@"setVideoGravity:"), (IMP)AMSetGravity, &s_origSetGravity);
+              Class ijk = NSClassFromString(@"IJKFFMoviePlayerController");
+              if (ijk) AMHook(ijk, NSSelectorFromString(@"setScalingMode:"), (IMP)AMSetScaling, &s_origSetScaling);
+          }
+
+          #pragma mark - IJK (Buffer, Hardware)
+
+          static IMP s_origIJKInitStr = NULL;
+          static IMP s_origIJKInitURL = NULL;
+
+          static void AMSetPlayerInt(id opts, NSString *key, int64_t v) {
+              SEL s = NSSelectorFromString(@"setPlayerOptionIntValue:forKey:");
+              if ([opts respondsToSelector:s]) ((void (*)(id, SEL, int64_t, id))objc_msgSend)(opts, s, v, key);
+          }
+
+          static void AMSetFormatStr(id opts, NSString *key, id v) {
+              SEL s = NSSelectorFromString(@"setFormatOptionString:forKey:");
+              if ([opts respondsToSelector:s]) ((void (*)(id, SEL, id, id))objc_msgSend)(opts, s, v, key);
+          }
+
+          static void AMTuneIJK(id opts) {
+              if (!opts) return;
+              @try {
+                  if (gOn[AMFHW]) {
+                      AMSetPlayerInt(opts, @"videotoolbox", 1);
+                      AMSetPlayerInt(opts, @"videotoolbox-max-frame-width", 4096);
+                      AMSetPlayerInt(opts, @"sws-flags", 512);
+                  }
+                  if (gOn[AMFFps60]) AMSetPlayerInt(opts, @"max-fps", 60);
+                  if (gOn[AMFBuffer]) {
+                      AMSetPlayerInt(opts, @"max-buffer-size", 128 * 1024 * 1024); // 128MB Instant Play
+                      AMSetPlayerInt(opts, @"analyzeduration", 1000000);
+                  }
+                  if (gOn[AMFDialogue]) {
+                      AMSetFormatStr(opts, @"af", @"volume=1.5,dynaudnorm=f=250:g=15"); // Dialogue Boost
+                  }
+                  if (gUpscaleLevel == 1) {
+                      AMSetFormatStr(opts, @"vf", @"scale=1920:-2:flags=lanczos,unsharp=5:5:1.0:5:5:0.0,eq=contrast=1.1:saturation=1.15");
+                  } else if (gUpscaleLevel == 2) {
+                      AMSetFormatStr(opts, @"vf", @"scale=3840:-2:flags=lanczos,unsharp=7:7:1.5:7:7:0.0,eq=contrast=1.15:saturation=1.25");
+                  }
+              } @catch (NSException *e) {}
+          }
+
+          static id AMIJKInitStr(id me, SEL sel, id url, id opts) {
+              AMTuneIJK(opts);
+              id r = ((id (*)(id, SEL, id, id))s_origIJKInitStr)(me, sel, url, opts);
+              if (r) gIJK = r;
+              return r;
+          }
+
+          static id AMIJKInitURL(id me, SEL sel, id url, id opts) {
+              AMTuneIJK(opts);
+              id r = ((id (*)(id, SEL, id, id))s_origIJKInitURL)(me, sel, url, opts);
+              if (r) gIJK = r;
+              return r;
+          }
+
+          static void AMInstallIJKHooks(void) {
+              Class c = NSClassFromString(@"IJKFFMoviePlayerController");
+              if (!c) return;
+              AMHook(c, NSSelectorFromString(@"initWithContentURLString:withOptions:"), (IMP)AMIJKInitStr, &s_origIJKInitStr);
+              AMHook(c, NSSelectorFromString(@"initWithContentURL:withOptions:"), (IMP)AMIJKInitURL, &s_origIJKInitURL);
+          }
+
+          #pragma mark - Qualidade HLS
+
+          @interface AMVariant : NSObject
+          @property (nonatomic, strong) NSURL *url;
+          @property (nonatomic) NSInteger width;
+          @property (nonatomic) NSInteger height;
+          @property (nonatomic) NSInteger bandwidth;
+          - (NSString *)label;
+          @end
+
+          @implementation AMVariant
+          - (NSString *)label {
+              if (self.height >= 2160) return @"4K";
+              if (self.height >= 1440) return @"1440p";
+              if (self.height >= 1080) return @"1080p";
+              if (self.height >= 720) return @"720p";
+              if (self.height > 0) return [NSString stringWithFormat:@"%ldp", (long)self.height];
+              return @"?";
+          }
+          @end
+
+          @interface AMHandler : NSObject <UIGestureRecognizerDelegate>
+          + (instancetype)shared;
+          - (void)onThreeFingerTap:(UITapGestureRecognizer *)g;
+          - (void)onQualityButton:(UIButton *)b;
+          - (void)onQualityItem:(id)item;
+          - (void)onSeekBack:(UIButton *)b;
+          - (void)onSeekFwd:(UIButton *)b;
+          - (void)handlePinch:(UIPinchGestureRecognizer *)g;
+          @end
+
+          static NSArray<AMVariant *> *gVariants = nil;
+          static BOOL gHasSepAudio = NO;
+          static AMVariant *gPlaying = nil;
+          static AMVariant *gChosen = nil;
+          static UIButton *gQBtn = nil;
+          static __weak id gNativeItem = nil;
+          static __weak id gNativeAdapter = nil;
+          static CGFloat gLastWidth = 0.0;
+          static const NSInteger kAMQualityTag = 880011;
+          static NSURL *gCurrentURL = nil;
+          static UIButton *gBackBtn = nil;
+          static UIButton *gFwdBtn = nil;
+          static NSTimer *gResumeTimer = nil;
+
+          static NSString *AMGroup(NSString *pattern, NSString *s) {
+              NSRegularExpression *rx = [NSRegularExpression regularExpressionWithPattern:pattern options:NSRegularExpressionCaseInsensitive error:nil];
+              NSTextCheckingResult *m = [rx firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
+              if (!m || m.numberOfRanges < 2) return nil;
+              NSRange r = [m rangeAtIndex:1];
+              return r.location == NSNotFound ? nil : [s substringWithRange:r];
+          }
+
+          static NSString *AMFetchText(NSURL *url, NSTimeInterval timeout) {
+              __block NSString *result = nil;
+              dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+              NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:timeout];
+              [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                  if (d.length > 0 && d.length < 2 * 1024 * 1024) result = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+                  dispatch_semaphore_signal(sem);
+              }] resume];
+              dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeout + 0.2) * NSEC_PER_SEC)));
+              return result;
+          }
+
+          static NSArray<AMVariant *> *AMParseMaster(NSString *text, NSURL *base, BOOL *hasSepAudio) {
+              NSMutableArray<AMVariant *> *all = [NSMutableArray array];
+              NSString *pending = nil;
+              for (NSString *raw in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                  NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                  if (!line.length) continue;
+                  if ([line hasPrefix:@"#EXT-X-MEDIA:"]) {
+                      if ([line.uppercaseString containsString:@"TYPE=AUDIO"] && [line.uppercaseString containsString:@"URI="]) *hasSepAudio = YES;
+                      continue;
+                  }
+                  if ([line hasPrefix:@"#EXT-X-STREAM-INF:"]) { pending = line; continue; }
+                  if ([line hasPrefix:@"#"]) continue;
+                  if (pending) {
+                      AMVariant *v = [AMVariant new];
+                      v.url = [NSURL URLWithString:line relativeToURL:base].absoluteURL;
+                      v.bandwidth = [AMGroup(@"[:,]BANDWIDTH=(\\d+)", pending) integerValue];
+                      NSRegularExpression *rx = [NSRegularExpression regularExpressionWithPattern:@"RESOLUTION=(\\d+)x(\\d+)" options:NSRegularExpressionCaseInsensitive error:nil];
+                      NSTextCheckingResult *m = [rx firstMatchInString:pending options:0 range:NSMakeRange(0, pending.length)];
+                      if (m && m.numberOfRanges >= 3) {
+                          v.width = [[pending substringWithRange:[m rangeAtIndex:1]] integerValue];
+                          v.height = [[pending substringWithRange:[m rangeAtIndex:2]] integerValue];
+                      }
+                      if (v.url) [all addObject:v];
+                      pending = nil;
+                  }
+              }
+              [all sortUsingComparator:^NSComparisonResult(AMVariant *a, AMVariant *b) { return a.height > b.height ? NSOrderedAscending : NSOrderedDescending; }];
+              return all;
+          }
+
+          static AMVariant *AMBestUnder(NSInteger limit) {
+              for (AMVariant *v in gVariants) { if (v.height > 0 && v.height <= limit) return v; }
+              return nil;
+          }
+
+          static void AMAnalyze(NSURL *url) {
+              gVariants = nil; gHasSepAudio = NO; gPlaying = nil; gChosen = nil;
+              if (!url || ![[url.path.pathExtension lowercaseString] isEqualToString:@"m3u8"]) return;
+              NSString *text = AMFetchText(url, 1.5);
+              if (!text || ![text containsString:@"#EXT-STREAM-INF"]) return;
+              BOOL sep = NO;
+              NSArray<AMVariant *> *vars = AMParseMaster(text, url, &sep);
+              gHasSepAudio = sep;
+              if (vars.count > 1) gVariants = vars;
+          }
+
+          #pragma mark - Qualidade UI
+
+          static void AMUpdateControls(void);
+
+          static NSString *AMQualityTitle(void) {
+              if (gUpscaleLevel == 1) return @"✨ 1080p";
+              if (gUpscaleLevel == 2) return @"🔥 4K";
+              if (gPlaying) return gPlaying.label;
+              if (gLastWidth >= 1800) return @"1080p";
+              if (gLastWidth > 0) return @"720p";
+              return @"Qualidade";
+          }
+
+          static NSAttributedString *AMQualityAttr(NSString *t) {
+              return [[NSAttributedString alloc] initWithString:t attributes:@{ NSFontAttributeName : [UIFont boldSystemFontOfSize:14], NSForegroundColorAttributeName : [UIColor whiteColor] }];
+          }
+
+          static id AMTopAdapterOf(id layer) {
+              SEL cs = NSSelectorFromString(@"topContainerView");
+              id topView = [layer respondsToSelector:cs] ? ((id (*)(id, SEL))objc_msgSend)(layer, cs) : nil;
+              NSArray<NSString *> *names = @[@"receiveStr", @"breakChildForRemote", @"iterationAfterCloneLibrary", @"encodeDoublySearchController"];
+              id fallback = nil;
+              for (NSString *n in names) {
+                  SEL s = NSSelectorFromString(n);
+                  if (![layer respondsToSelector:s]) continue;
+                  id ad = ((id (*)(id, SEL))objc_msgSend)(layer, s);
+                  if (!ad) continue;
+                  if (!fallback) fallback = ad;
+                  @try { if (topView && [ad valueForKey:@"view"] == topView) return ad; } @catch (NSException *e) {}
+              }
+              return fallback;
+          }
+
+          static void AMRefreshNativeQuality(void) {
+              id item = gNativeItem; id ad = gNativeAdapter;
+              if (!item || !ad) return;
+              SEL st = NSSelectorFromString(@"setTitle:");
+              if ([item respondsToSelector:st]) ((void (*)(id, SEL, id))objc_msgSend)(item, st, AMQualityAttr(AMQualityTitle()));
+              SEL up = NSSelectorFromString(@"updateContentForItemWithTag:");
+              SEL rl = NSSelectorFromString(@"reload");
+              if ([ad respondsToSelector:up]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(ad, up, kAMQualityTag);
+              else if ([ad respondsToSelector:rl]) ((void (*)(id, SEL))objc_msgSend)(ad, rl);
+          }
+
+          static void AMInstallQualityItem(id layer) {
+              if (!gOn[AMFQBtn]) return;
+              Class itemCls = NSClassFromString(@"OSEdgeControlButtonItem");
+              SEL initSel = NSSelectorFromString(@"initWithTitle:target:action:tag:");
+              SEL addSel = NSSelectorFromString(@"addItem:");
+              if (!itemCls || ![itemCls instancesRespondToSelector:initSel]) return;
+              id ad = AMTopAdapterOf(layer);
+              if (!ad || ![ad respondsToSelector:addSel]) return;
+              if (gNativeItem && gNativeAdapter == ad) return;
+
+              id item = ((id (*)(id, SEL, id, id, SEL, NSInteger))objc_msgSend)([itemCls alloc], initSel, AMQualityAttr(AMQualityTitle()), [AMHandler shared], @selector(onQualityItem:), kAMQualityTag);
+              if (!item) return;
+              ((void (*)(id, SEL, id))objc_msgSend)(ad, addSel, item);
+              SEL rl = NSSelectorFromString(@"reload");
+              if ([ad respondsToSelector:rl]) ((void (*)(id, SEL))objc_msgSend)(ad, rl);
+              gNativeItem = item; gNativeAdapter = ad;
+              dispatch_async(dispatch_get_main_queue(), ^{ AMUpdateControls(); });
+          }
+
+          static IMP s_origAddTop = NULL;
+          static IMP s_origPresSize = NULL;
+
+          static void AMAddItemsTop(id layer, SEL sel) {
+              ((void (*)(id, SEL))s_origAddTop)(layer, sel);
+              @try { AMInstallQualityItem(layer); } @catch (NSException *e) {}
+          }
+
+          static void AMPresSize(id layer, SEL sel, id player, CGSize size) {
+              ((void (*)(id, SEL, id, CGSize))s_origPresSize)(layer, sel, player, size);
+              gLastWidth = size.width;
+              @try { AMRefreshNativeQuality(); } @catch (NSException *e) {}
+          }
+
+          static void AMInstallControlLayerHooks(void) {
+              Class c = NSClassFromString(@"OSEdgeControlLayer");
+              if (!c) return;
+              AMHook(c, NSSelectorFromString(@"_addItemsToTopAdapter"), (IMP)AMAddItemsTop, &s_origAddTop);
+              AMHook(c, NSSelectorFromString(@"videoPlayer:presentationSizeDidChange:"), (IMP)AMPresSize, &s_origPresSize);
+          }
+
+          static void AMToast(NSString *text) {
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  UIView *pv = AMPlayerView(gPlayer); if (!pv) return;
+                  UILabel *l = [UILabel new];
+                  l.text = [NSString stringWithFormat:@"  %@  ", text];
+                  l.font = [UIFont boldSystemFontOfSize:14]; l.textColor = [UIColor whiteColor];
+                  l.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.7];
+                  l.layer.cornerRadius = 8.0; l.layer.masksToBounds = YES; l.userInteractionEnabled = NO;
+                  [l sizeToFit];
+                  l.frame = CGRectMake((pv.bounds.size.width - l.bounds.size.width) / 2.0, MAX(pv.safeAreaInsets.top, 8.0) + 12.0, l.bounds.size.width, 32.0);
+                  [pv addSubview:l];
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [l removeFromSuperview]; });
+              });
+          }
+
+          static void AMSeekBy(double delta) {
+              id p = gPlayer;
+              SEL ct = NSSelectorFromString(@"currentTime");
+              SEL du = NSSelectorFromString(@"duration");
+              SEL sk = NSSelectorFromString(@"seekToTime:completionHandler:");
+              if (!p || ![p respondsToSelector:ct] || ![p respondsToSelector:sk]) return;
+              double cur = ((double (*)(id, SEL))objc_msgSend)(p, ct);
+              double dur = [p respondsToSelector:du] ? ((double (*)(id, SEL))objc_msgSend)(p, du) : 0.0;
+              double target = cur + delta;
+              if (target < 0.0) target = 0.0;
+              if (dur > 2.0 && target > dur - 1.0) target = dur - 1.0;
+              ((void (*)(id, SEL, double, id))objc_msgSend)(p, sk, target, nil);
+              AMToast(delta < 0 ? @"↺ -10 s" : @"+10 s ↻");
+          }
+
+          static void AMUpdateControls(void) {
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  id player = gPlayer; UIView *pv = AMPlayerView(player);
+                  BOOL base = (player != nil && pv != nil);
+                  BOOL showQ = base && gOn[AMFQBtn] && gNativeItem == nil;
+                  UIWindow *currentWindow = pv.window ?: AMTopWindow();
+
+                  if (base && currentWindow) {
+                      if (!gBackBtn) {
+                          gBackBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                          gBackBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.4];
+                          gBackBtn.layer.cornerRadius = 30.0; gBackBtn.layer.masksToBounds = YES;
+                          gBackBtn.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+                          [gBackBtn setTitle:@"↺ 10" forState:UIControlStateNormal];
+                          [gBackBtn addTarget:[AMHandler shared] action:@selector(onSeekBack:) forControlEvents:UIControlEventTouchUpInside];
+                      }
+                      if (!gFwdBtn) {
+                          gFwdBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                          gFwdBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.4];
+                          gFwdBtn.layer.cornerRadius = 30.0; gFwdBtn.layer.masksToBounds = YES;
+                          gFwdBtn.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+                          [gFwdBtn setTitle:@"10 ↻" forState:UIControlStateNormal];
+                          [gFwdBtn addTarget:[AMHandler shared] action:@selector(onSeekFwd:) forControlEvents:UIControlEventTouchUpInside];
+                      }
+                      if (gBackBtn.superview != currentWindow) { [gBackBtn removeFromSuperview]; [currentWindow addSubview:gBackBtn]; }
+                      if (gFwdBtn.superview != currentWindow) { [gFwdBtn removeFromSuperview]; [currentWindow addSubview:gFwdBtn]; }
+                      [currentWindow bringSubviewToFront:gBackBtn]; [currentWindow bringSubviewToFront:gFwdBtn];
+                      CGFloat h = 60.0, w = 60.0; CGFloat y = (currentWindow.bounds.size.height - h) / 2.0;
+                      gBackBtn.frame = CGRectMake(20.0, y, w, h);
+                      gFwdBtn.frame = CGRectMake(currentWindow.bounds.size.width - w - 20.0, y, w, h);
+                  } else { [gBackBtn removeFromSuperview]; [gFwdBtn removeFromSuperview]; }
+
+                  if (showQ && !gQBtn) {
+                      gQBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                      gQBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+                      [gQBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+                      gQBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+                      gQBtn.layer.cornerRadius = 15.0; gQBtn.layer.masksToBounds = YES;
+                      [gQBtn addTarget:[AMHandler shared] action:@selector(onQualityButton:) forControlEvents:UIControlEventTouchUpInside];
+                  }
+                  if (!showQ && gQBtn) { [gQBtn removeFromSuperview]; gQBtn = nil; }
+                  if (showQ && currentWindow) {
+                      [gQBtn setTitle:AMQualityTitle() forState:UIControlStateNormal];
+                      CGFloat w = 80.0, h = 30.0;
+                      CGFloat x = currentWindow.bounds.size.width - w - 14.0 - currentWindow.safeAreaInsets.right;
+                      gQBtn.frame = CGRectMake(x, 80, w, h);
+                      if (gQBtn.superview != currentWindow) { [gQBtn removeFromSuperview]; [currentWindow addSubview:gQBtn]; }
+                      [currentWindow bringSubviewToFront:gQBtn];
+                  }
+
+                  // Adiciona o gesto de pinça na view do player
+                  if (base && !objc_getAssociatedObject(pv, @selector(handlePinch:))) {
+                      UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:[AMHandler shared] action:@selector(handlePinch:)];
+                      pinch.delegate = [AMHandler shared];
+                      [pv addGestureRecognizer:pinch];
+                      objc_setAssociatedObject(pv, @selector(handlePinch:), @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                  }
+              });
+          }
+
+          static void AMUpdateQualityButton(void) {
+              AMUpdateControls();
+              AMRefreshNativeQuality();
+              AMApplyVideoFilters();
+          }
+
+          static void AMSwitchTo(AMVariant *choice) {
+              id player = gPlayer;
+              AMVariant *target = choice ?: AMBestUnder(4096);
+              if (!player || !target) return;
+              Class A = NSClassFromString(@"OSVideoPlayerURLAsset");
+              SEL initSel = NSSelectorFromString(@"initWithURL:");
+              SEL swSel = NSSelectorFromString(@"switchVideoDefinition:");
+              if (!A || ![A instancesRespondToSelector:initSel] || ![player respondsToSelector:swSel]) return;
+
+              id na = ((id (*)(id, SEL, id))objc_msgSend)([A alloc], initSel, target.url);
+              if (!na) return;
+              gSwitching = YES; ((void (*)(id, SEL, id))objc_msgSend)(player, swSel, na); gSwitching = NO;
+              gPlaying = target; gChosen = choice;
+              AMUpdateQualityButton();
+          }
+
+          static void AMReloadPlayerWithFilters(void) {
+              if (!gPlayer || !gCurrentURL) return;
+              Class A = NSClassFromString(@"OSVideoPlayerURLAsset");
+              SEL initSel = NSSelectorFromString(@"initWithURL:");
+              SEL swSel = NSSelectorFromString(@"switchVideoDefinition:");
+              if (!A || ![A instancesRespondToSelector:initSel] || ![gPlayer respondsToSelector:swSel]) return;
+
+              id na = ((id (*)(id, SEL, id))objc_msgSend)([A alloc], initSel, gCurrentURL);
+              if (na) {
+                  gSwitching = YES; ((void (*)(id, SEL, id))objc_msgSend)(gPlayer, swSel, na); gSwitching = NO;
+                  AMToast(gUpscaleLevel == 1 ? @"✨ Nitidez 1080p" : (gUpscaleLevel == 2 ? @"🔥 Nitidez 4K" : @"Restaurado Original"));
+                  AMUpdateQualityButton();
+              }
+          }
+
+          static IMP s_origSetURLAsset = NULL;
+
+          static void AMSetURLAsset(id player, SEL sel, id asset) {
+              if (player) gPlayer = player;
+              if (asset && !gSwitching) {
+                  SEL muSel = NSSelectorFromString(@"mediaURL");
+                  NSURL *u = [asset respondsToSelector:muSel] ? ((id (*)(id, SEL))objc_msgSend)(asset, muSel) : nil;
+                  if (u) {
+                      gCurrentURL = u;
+                      AMAnalyze(u);
+                  }
+              }
+              ((void (*)(id, SEL, id))s_origSetURLAsset)(player, sel, asset);
+              AMUpdateQualityButton();
+
+              // Retomar Inteligente (-5s)
+              if (gOn[AMFResume] && gCurrentURL) {
+                  NSString *key = [NSString stringWithFormat:@"resume_%@", gCurrentURL.absoluteString];
+                  NSNumber *savedTime = [[NSUserDefaults standardUserDefaults] objectForKey:key];
+                  if (savedTime && [savedTime doubleValue] > 5.0) {
+                      double seekTo = [savedTime doubleValue] - 5.0;
+                      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                          id p = gPlayer;
+                          SEL sk = NSSelectorFromString(@"seekToTime:completionHandler:");
+                          if (p && [p respondsToSelector:sk]) {
+                              ((void (*)(id, SEL, double, id))objc_msgSend)(p, sk, seekTo, nil);
+                              AMToast(@"↺ Retomando 5s antes...");
+                          }
+                      });
+                  }
+
+                  [gResumeTimer invalidate];
+                  gResumeTimer = [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(NSTimer *t) {
+                      id p = gPlayer;
+                      SEL ct = NSSelectorFromString(@"currentTime");
+                      if (p && [p respondsToSelector:ct]) {
+                          double cur = ((double (*)(id, SEL))objc_msgSend)(p, ct);
+                          if (cur > 0) [[NSUserDefaults standardUserDefaults] setObject:@(cur) forKey:key];
+                      }
+                  }];
+              }
+          }
+
+          static void AMInstallQualityHooks(void) {
+              Class c = NSClassFromString(@"OSBaseVideoPlayer");
+              if (!c) return;
+              AMHook(c, NSSelectorFromString(@"setURLAsset:"), (IMP)AMSetURLAsset, &s_origSetURLAsset);
+          }
+
+          #pragma mark - Estatísticas e Painel
+
+          static NSString *AMStatsText(void) {
+              id ij = gIJK; if (!ij) return nil;
+              NSInteger w = [[ij valueForKeyPath:@"monitor.width"] integerValue]; NSInteger h = [[ij valueForKeyPath:@"monitor.height"] integerValue];
+              id codec = [ij valueForKeyPath:@"monitor.vcodec"]; long long br = [[ij valueForKeyPath:@"monitor.bitrate"] longLongValue];
+              float fps = [[ij valueForKeyPath:@"fpsAtOutput"] floatValue]; if (fps <= 0.0f) fps = [[ij valueForKeyPath:@"monitor.fps"] floatValue];
+              BOOL hw = [[ij valueForKeyPath:@"isVideoToolboxOpen"] boolValue];
+
+              NSMutableArray<NSString *> *parts = [NSMutableArray array];
+              if (w > 0 && h > 0) [parts addObject:[NSString stringWithFormat:@"%ldx%ld", (long)w, (long)h]];
+              if ([codec isKindOfClass:[NSString class]] && [codec length]) [parts addObject:codec];
+              [parts addObject:hw ? @"HARDWARE ✅" : @"SOFTWARE ❌"];
+              if (fps > 0.0f) [parts addObject:[NSString stringWithFormat:@"%.0f fps", fps]];
+              if (br > 0) [parts addObject:[NSString stringWithFormat:@"%.1f Mbps", br / 1000000.0]];
+              return [parts componentsJoinedByString:@" • "];
+          }
+
+          static NSString *AMDiagnosticText(void) {
+              NSMutableString *t = [NSMutableString string];
+              NSString *st = AMStatsText();
+              [t appendFormat:@"Vídeo: %@\n", st ?: @"nenhum"];
+              NSString *modeStr = @"Padrão";
+              if (gScreenMode == 1) modeStr = @"Preencher (Cortar)";
+              if (gScreenMode == 2) modeStr = @"Esticar";
+              [t appendFormat:@"Ecrã: %@\nZoom: %.1fx", modeStr, gCurrentScale];
+              return t;
+          }
+
+          static void AMShowPanel(void) {
+              UIViewController *top = AMTopController();
+              if (!top || [top isKindOfClass:[UIAlertController class]]) return;
+              UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"AirMoviePlus (Premium)" message:AMDiagnosticText() preferredStyle:UIAlertControllerStyleAlert];
+              
+              for (int i = 0; i < AMFCount; i++) {
+                  int idx = i;
+                  NSString *title = [NSString stringWithFormat:@"%@ %@", gOn[i] ? @"✅" : @"⬜️", kFlagTitles[i]];
+                  [ac addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                      gOn[idx] = !gOn[idx];
+                      [[NSUserDefaults standardUserDefaults] setBool:gOn[idx] forKey:AMFlagKey(idx)];
+                      if (idx == AMFQBtn) AMUpdateControls();
+                      if (idx == AMFOLED || idx == AMFHDR) AMApplyVideoFilters();
+                      if (idx == AMFSpatial) AMSetupAudio();
+                      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ AMShowPanel(); });
+                  }]];
+              }
+              
+              NSString *m0 = [NSString stringWithFormat:@"%@ Ecrã: Padrão", gScreenMode == 0 ? @"✅" : @"⬜️"];
+              NSString *m1 = [NSString stringWithFormat:@"%@ Ecrã: Preencher (Cortar)", gScreenMode == 1 ? @"✅" : @"⬜️"];
+              NSString *m2 = [NSString stringWithFormat:@"%@ Ecrã: Esticar", gScreenMode == 2 ? @"✅" : @"⬜️"];
+              
+              [ac addAction:[UIAlertAction actionWithTitle:m0 style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { gScreenMode = 0; AMUpdateQualityButton(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ AMShowPanel(); }); }]];
+              [ac addAction:[UIAlertAction actionWithTitle:m1 style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { gScreenMode = 1; AMUpdateQualityButton(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ AMShowPanel(); }); }]];
+              [ac addAction:[UIAlertAction actionWithTitle:m2 style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { gScreenMode = 2; AMUpdateQualityButton(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ AMShowPanel(); }); }]];
+              
+              [ac addAction:[UIAlertAction actionWithTitle:@"Resetar Zoom (Pinça)" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+                  gCurrentScale = 1.0;
+                  UIView *pv = AMPlayerView(gPlayer);
+                  if (pv) pv.transform = CGAffineTransformIdentity;
+              }]];
+              
+              [ac addAction:[UIAlertAction actionWithTitle:@"Fechar" style:UIAlertActionStyleCancel handler:nil]];
+              [top presentViewController:ac animated:YES completion:nil];
+          }
+
+          static void AMShowQualityMenu(UIView *source) {
+              UIViewController *vc = AMTopFrom(AMControllerForView(source) ?: AMTopController());
+              if (!vc || [vc isKindOfClass:[UIAlertController class]]) return;
+
+              UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Qualidade & Nitidez" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+
+              if (gVariants.count >= 2 && !gHasSepAudio) {
+                  [ac addAction:[UIAlertAction actionWithTitle:@"✅ Automático (máx)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { AMSwitchTo(nil); }]];
+                  for (AMVariant *v in gVariants) {
+                      [ac addAction:[UIAlertAction actionWithTitle:v.label style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { AMSwitchTo(v); }]];
+                  }
+              } else {
+                  NSString *t0 = [NSString stringWithFormat:@"%@ ❌ Original", gUpscaleLevel == 0 ? @"✅" : @"⬜️"];
+                  NSString *t1 = [NSString stringWithFormat:@"%@ ✨ Falso 1080p", gUpscaleLevel == 1 ? @"✅" : @"⬜️"];
+                  NSString *t2 = [NSString stringWithFormat:@"%@ 🔥 Falso 4K", gUpscaleLevel == 2 ? @"✅" : @"⬜️"];
+                  [ac addAction:[UIAlertAction actionWithTitle:t0 style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { gUpscaleLevel = 0; AMReloadPlayerWithFilters(); }]];
+                  [ac addAction:[UIAlertAction actionWithTitle:t1 style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { gUpscaleLevel = 1; AMReloadPlayerWithFilters(); }]];
+                  [ac addAction:[UIAlertAction actionWithTitle:t2 style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { gUpscaleLevel = 2; AMReloadPlayerWithFilters(); }]];
+              }
+
+              [ac addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+              UIPopoverPresentationController *pop = ac.popoverPresentationController;
+              if (pop && source) { pop.sourceView = source; pop.sourceRect = CGRectMake(source.bounds.size.width - 60.0, 40.0, 1.0, 1.0); }
+              [vc presentViewController:ac animated:YES completion:nil];
+          }
+
+          @implementation AMHandler
+          + (instancetype)shared {
+              static AMHandler *s; static dispatch_once_t once;
+              dispatch_once(&once, ^{ s = [AMHandler new]; });
+              return s;
+          }
+          - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g { return YES; }
+          - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other { return YES; }
+          - (void)onThreeFingerTap:(UITapGestureRecognizer *)g { if (g.state == UIGestureRecognizerStateEnded) AMShowPanel(); }
+          - (void)onSeekBack:(UIButton *)b { AMSeekBy(-10.0); }
+          - (void)onSeekFwd:(UIButton *)b { AMSeekBy(10.0); }
+          - (void)onQualityButton:(UIButton *)b { AMShowQualityMenu(b); }
+          - (void)onQualityItem:(id)item { AMShowQualityMenu(AMPlayerView(gPlayer)); }
+          
+          - (void)handlePinch:(UIPinchGestureRecognizer *)g {
+              if (!gOn[AMFPinch]) return;
+              UIView *pv = AMPlayerView(gPlayer);
+              if (!pv) return;
+              
+              if (g.state == UIGestureRecognizerStateBegan || g.state == UIGestureRecognizerStateChanged) {
+                  gCurrentScale *= g.scale;
+                  g.scale = 1.0;
+                  // Limita o zoom entre 0.5x e 3.0x
+                  gCurrentScale = MAX(0.5, MIN(gCurrentScale, 3.0));
+                  pv.transform = CGAffineTransformMakeScale(gCurrentScale, gCurrentScale);
+              }
+          }
+          @end
+
+          #pragma mark - Instalação
+
+          static void AMInstallOnWindow(UIWindow *w) {
+              if (!w || w.windowLevel >= UIWindowLevelAlert) return;
+              if (objc_getAssociatedObject(w, kWindowKey)) return;
+
+              AMHandler *h = [AMHandler shared];
+              UITapGestureRecognizer *panel = [[UITapGestureRecognizer alloc] initWithTarget:h action:@selector(onThreeFingerTap:)];
+              panel.numberOfTouchesRequired = 3; panel.numberOfTapsRequired = 1;
+              panel.cancelsTouchesInView = NO; panel.delegate = h;
+              [w addGestureRecognizer:panel];
+              objc_setAssociatedObject(w, kWindowKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+          }
+
+          static void AMInstallEverywhere(void) {
+              for (UIWindow *w in AMAllWindows()) AMInstallOnWindow(w);
+          }
+
+          static void AMRegisterObservers(void) {
+              NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+              NSOperationQueue *mq = [NSOperationQueue mainQueue];
+              void (^installAll)(NSNotification *) = ^(NSNotification *n) { AMInstallEverywhere(); AMUpdateControls(); };
+              [nc addObserverForName:UIWindowDidBecomeVisibleNotification object:nil queue:mq usingBlock:installAll];
+              [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:mq usingBlock:installAll];
+              [nc addObserverForName:UIDeviceOrientationDidChangeNotification object:nil queue:mq usingBlock:installAll];
+          }
+
+          __attribute__((constructor))
+          static void AMInit(void) {
+              static BOOL done = NO; if (done) return; done = YES;
+              AMLoadFlags();
+              AMSetupAudio();
+              AMInstallIJKHooks();
+              AMInstallQualityHooks();
+              AMInstallControlLayerHooks();
+              AMInstallScalingHooks();
+              AMRegisterObservers();
+              [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { AMUpdateControls(); }];
+          }
+          AM_EOF
+
+      - name: Compilar AirMoviePlus.dylib
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
+            -miphoneos-version-min=12.0 -Wno-deprecated-declarations \
+            -framework Foundation -framework CoreGraphics -framework UIKit \
+            -framework QuartzCore -framework AVFoundation -framework CoreImage -framework MediaPlayer \
+            -install_name @rpath/AirMoviePlus.dylib \
+            -o AirMoviePlus.dylib AirMoviePlus.m
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AirMoviePlus
+          path: AirMoviePlus.dylib
